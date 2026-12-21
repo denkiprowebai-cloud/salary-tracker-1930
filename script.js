@@ -202,6 +202,37 @@
   };
 
   // ---------------------------------------------------------------------------
+  // Api (Node.js + SQLite backend при запуске по HTTP)
+  // ---------------------------------------------------------------------------
+  var Api = {
+    isBackend: window.location.protocol === 'http:' || window.location.protocol === 'https:',
+
+    request: function (method, path, body) {
+      var opts = {
+        method: method,
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }
+      };
+      if (body !== undefined) {
+        opts.body = JSON.stringify(body);
+      }
+      return fetch(path, opts).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok) {
+            if (res.status === 401 && path.indexOf('/api/auth/') !== 0) {
+              UI.showAuthScreen('login');
+            }
+            var err = new Error(data.error || ('Ошибка сервера (' + res.status + ')'));
+            err.status = res.status;
+            throw err;
+          }
+          return data;
+        });
+      });
+    }
+  };
+
+  // ---------------------------------------------------------------------------
   // Storage
   // ---------------------------------------------------------------------------
   var Storage = {
@@ -723,6 +754,48 @@
       }
 
       return months;
+    },
+
+    getMonthlyCashflowSeries: function (monthsCount) {
+      var count = monthsCount || 12;
+      var now = new Date();
+      var months = [];
+      for (var i = count - 1; i >= 0; i--) {
+        var dt = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        var ym = dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0');
+        months.push({
+          month: ym,
+          shortLabel: MONTH_NAMES_SHORT[dt.getMonth()],
+          fullLabel: MONTH_NAMES_FULL[dt.getMonth()] + ' ' + dt.getFullYear(),
+          income: 0,
+          expense: 0,
+          balance: 0
+        });
+      }
+
+      for (var j = 0; j < months.length; j++) {
+        var ymPrefix = months[j].month;
+        var mEnd = ymPrefix + '-31';
+        var incK = 0;
+        var expK = 0;
+        var balK = 0;
+        for (var k = 0; k < App.state.transactions.length; k++) {
+          var t = App.state.transactions[k];
+          var valK = Utils.toKopecks(t.amount);
+          if (t.date.slice(0, 7) === ymPrefix) {
+            if (t.type === 'income') incK += valK;
+            else expK += valK;
+          }
+          if (t.date <= mEnd) {
+            balK += t.type === 'income' ? valK : -valK;
+          }
+        }
+        months[j].income = Utils.fromKopecks(incK);
+        months[j].expense = Utils.fromKopecks(expK);
+        months[j].balance = Utils.fromKopecks(balK);
+      }
+
+      return months;
     }
   };
 
@@ -890,8 +963,8 @@
         return;
       }
 
-      var width = 600;
-      var height = 240;
+      var width = 760;
+      var height = 250;
       var padLeft = 68;
       var padRight = 20;
       var padTop = 20;
@@ -899,49 +972,45 @@
       var plotW = width - padLeft - padRight;
       var plotH = height - padTop - padBottom;
 
-      var minVal = series[0].balance;
-      var maxVal = series[0].balance;
+      var minVal = 0;
+      var maxVal = 0;
       series.forEach(function (pt) {
-        if (pt.balance < minVal) minVal = pt.balance;
-        if (pt.balance > maxVal) maxVal = pt.balance;
+        var candidates = [pt.income || 0, pt.expense || 0, pt.balance || 0];
+        candidates.forEach(function (v) {
+          if (v < minVal) minVal = v;
+          if (v > maxVal) maxVal = v;
+        });
       });
 
-      var allEqual = minVal === maxVal;
       var yMin;
       var yMax;
-      if (allEqual) {
-        var base = minVal === 0 ? 100 : Math.abs(minVal) * 0.2;
-        yMin = minVal - base;
-        yMax = maxVal + base;
+      if (minVal === maxVal) {
+        yMin = 0;
+        yMax = 100;
       } else {
         var span = maxVal - minVal;
-        var margin = span * 0.1;
-        yMin = minVal - margin;
+        var margin = span * 0.12;
+        yMin = minVal < 0 ? minVal - margin : 0;
         yMax = maxVal + margin;
       }
 
       var yFor = function (val) {
-        if (allEqual) {
-          return padTop + plotH / 2;
-        }
         return padTop + ((yMax - val) / (yMax - yMin)) * plotH;
       };
 
-      var xFor = function (idx) {
-        if (series.length <= 1) {
-          return padLeft + plotW / 2;
-        }
-        return padLeft + (idx / (series.length - 1)) * plotW;
+      var groupW = plotW / series.length;
+      var barW = Math.max(6, Math.min(16, (groupW - 10) / 2));
+      var xCenter = function (idx) {
+        return padLeft + (idx + 0.5) * groupW;
       };
 
       var svg = Charts.svgEl('svg', {
         viewBox: '0 0 ' + width + ' ' + height,
         class: 'chart-balance-svg',
         role: 'img',
-        'aria-label': 'График динамики баланса за последние 12 месяцев'
+        'aria-label': 'График доходов, расходов и баланса за 12 месяцев'
       });
 
-      // 4 горизонтальные линии сетки
       var gridCount = 4;
       for (var g = 0; g < gridCount; g++) {
         var ratio = g / (gridCount - 1);
@@ -967,9 +1036,8 @@
         svg.appendChild(yLabel);
       }
 
-      // Выделить нулевую линию, если диапазон пересекает ноль
+      var zeroY = yFor(0);
       if (yMin < 0 && yMax > 0) {
-        var zeroY = yFor(0);
         svg.appendChild(Charts.svgEl('line', {
           x1: padLeft,
           y1: zeroY.toFixed(1),
@@ -979,9 +1047,45 @@
         }));
       }
 
-      // Ломаная
+      // Столбцы доходов и расходов
+      series.forEach(function (pt, idx) {
+        var cx = xCenter(idx);
+        var incH = Math.max(0, zeroY - yFor(pt.income || 0));
+        if (incH > 0) {
+          var incRect = Charts.svgEl('rect', {
+            x: (cx - barW - 1).toFixed(1),
+            y: yFor(pt.income || 0).toFixed(1),
+            width: barW.toFixed(1),
+            height: incH.toFixed(1),
+            rx: 2,
+            class: 'chart-bar-income'
+          });
+          var incTitle = Charts.svgEl('title');
+          incTitle.textContent = pt.fullLabel + ' — Доходы: ' + Utils.formatMoney(pt.income || 0);
+          incRect.appendChild(incTitle);
+          svg.appendChild(incRect);
+        }
+
+        var expH = Math.max(0, zeroY - yFor(pt.expense || 0));
+        if (expH > 0) {
+          var expRect = Charts.svgEl('rect', {
+            x: (cx + 1).toFixed(1),
+            y: yFor(pt.expense || 0).toFixed(1),
+            width: barW.toFixed(1),
+            height: expH.toFixed(1),
+            rx: 2,
+            class: 'chart-bar-expense'
+          });
+          var expTitle = Charts.svgEl('title');
+          expTitle.textContent = pt.fullLabel + ' — Расходы: ' + Utils.formatMoney(pt.expense || 0);
+          expRect.appendChild(expTitle);
+          svg.appendChild(expRect);
+        }
+      });
+
+      // Линия накопительного баланса
       var polyPoints = series.map(function (pt, idx) {
-        return xFor(idx).toFixed(1) + ',' + yFor(pt.balance).toFixed(1);
+        return xCenter(idx).toFixed(1) + ',' + yFor(pt.balance).toFixed(1);
       }).join(' ');
 
       svg.appendChild(Charts.svgEl('polyline', {
@@ -989,9 +1093,8 @@
         class: 'chart-balance-line'
       }));
 
-      // Точки и подписи X
       series.forEach(function (pt, idx) {
-        var cx = xFor(idx);
+        var cx = xCenter(idx);
         var cy = yFor(pt.balance);
 
         var xLabel = Charts.svgEl('text', {
@@ -1010,12 +1113,30 @@
           class: 'chart-balance-point'
         });
         var title = Charts.svgEl('title');
-        title.textContent = pt.fullLabel + ': ' + Utils.formatMoney(pt.balance);
+        title.textContent = pt.fullLabel + ' — Баланс: ' + Utils.formatMoney(pt.balance);
         circle.appendChild(title);
         svg.appendChild(circle);
       });
 
       container.appendChild(svg);
+
+      var legend = document.createElement('div');
+      legend.className = 'chart-combo-legend';
+      [
+        { label: 'Доходы', color: 'var(--income)' },
+        { label: 'Расходы', color: 'var(--expense)' },
+        { label: 'Баланс', color: 'var(--savings)' }
+      ].forEach(function (item) {
+        var span = document.createElement('span');
+        span.className = 'chart-combo-legend__item';
+        var sw = document.createElement('span');
+        sw.className = 'chart-combo-legend__swatch';
+        sw.style.backgroundColor = item.color;
+        span.appendChild(sw);
+        span.appendChild(document.createTextNode(item.label));
+        legend.appendChild(span);
+      });
+      container.appendChild(legend);
     }
   };
 
@@ -1029,6 +1150,27 @@
     cacheElements: function () {
       UI.els = {
         html: document.documentElement,
+        authScreen: document.getElementById('auth-screen'),
+        appShell: document.getElementById('app-shell'),
+        authTabLogin: document.getElementById('auth-tab-login'),
+        authTabRegister: document.getElementById('auth-tab-register'),
+        authForm: document.getElementById('auth-form'),
+        authUsername: document.getElementById('auth-username'),
+        authPassword: document.getElementById('auth-password'),
+        authConfirmGroup: document.getElementById('auth-confirm-group'),
+        authPasswordConfirm: document.getElementById('auth-password-confirm'),
+        authError: document.getElementById('auth-error'),
+        authSubmit: document.getElementById('auth-submit'),
+        userPanel: document.getElementById('user-panel'),
+        userName: document.getElementById('user-name'),
+        btnLogout: document.getElementById('btn-logout'),
+        navLinks: document.querySelectorAll('.app-nav__link'),
+        periodControls: document.getElementById('period-controls'),
+        pageHome: document.getElementById('page-home'),
+        pageTransactions: document.getElementById('page-transactions'),
+        pageAnalytics: document.getElementById('page-analytics'),
+        recentTransactionsList: document.getElementById('recent-transactions-list'),
+        recentEmpty: document.getElementById('recent-empty'),
         balanceValue: document.getElementById('balance-value'),
         themeToggle: document.getElementById('theme-toggle'),
         btnOpenSettings: document.getElementById('btn-open-settings'),
@@ -1041,6 +1183,11 @@
         summaryIncome: document.getElementById('summary-income'),
         summaryExpense: document.getElementById('summary-expense'),
         summaryNet: document.getElementById('summary-net'),
+        kpiRingExpense: document.getElementById('kpi-ring-expense'),
+        kpiRingNet: document.getElementById('kpi-ring-net'),
+        kpiBars: document.getElementById('kpi-bars'),
+        tableExpenses: document.getElementById('table-expenses'),
+        tableIncome: document.getElementById('table-income'),
         chartExpenses: document.getElementById('chart-expenses'),
         chartIncome: document.getElementById('chart-income'),
         chartBalance: document.getElementById('chart-balance'),
@@ -1088,46 +1235,48 @@
         confirmOk: document.getElementById('confirm-ok'),
         confirmCancel: document.getElementById('confirm-cancel'),
 
-        toastContainer: document.getElementById('toast-container'),
-        pages: document.querySelectorAll('.page[data-page]'),
-        navLinks: document.querySelectorAll('.app-nav__link[data-page-link]')
+        toastContainer: document.getElementById('toast-container')
       };
-    },
-
-    getPageFromHash: function () {
-      var hash = (window.location.hash || '').replace(/^#/, '').trim();
-      if (hash === 'transactions' || hash === 'analytics' || hash === 'home') {
-        return hash;
-      }
-      return 'home';
-    },
-
-    setActivePage: function (page) {
-      var resolved = (page === 'transactions' || page === 'analytics') ? page : 'home';
-      UI.els.pages.forEach(function (el) {
-        var isTarget = el.getAttribute('data-page') === resolved;
-        el.hidden = !isTarget;
-      });
-      UI.els.navLinks.forEach(function (link) {
-        var isTarget = link.getAttribute('data-page-link') === resolved;
-        link.classList.toggle('is-active', isTarget);
-        if (isTarget) {
-          link.setAttribute('aria-current', 'page');
-        } else {
-          link.removeAttribute('aria-current');
-        }
-      });
-      if (resolved === 'analytics') {
-        UI.renderCharts();
-      }
     },
 
     init: function () {
       UI.cacheElements();
       UI.applyTheme(App.state.settings.theme);
       UI.bindEvents();
+      UI.setPage(UI.pageFromHash(), false);
       UI.renderAll();
-      UI.setActivePage(UI.getPageFromHash());
+    },
+
+    pageFromHash: function () {
+      var hash = (window.location.hash || '').replace(/^#/, '');
+      if (hash === 'transactions' || hash === 'analytics' || hash === 'home') {
+        return hash;
+      }
+      return 'home';
+    },
+
+    setPage: function (page, updateHash) {
+      var resolved = (page === 'transactions' || page === 'analytics') ? page : 'home';
+      App.state.page = resolved;
+
+      UI.els.pageHome.hidden = resolved !== 'home';
+      UI.els.pageTransactions.hidden = resolved !== 'transactions';
+      UI.els.pageAnalytics.hidden = resolved !== 'analytics';
+      UI.els.periodControls.hidden = resolved === 'transactions';
+
+      UI.els.navLinks.forEach(function (link) {
+        var active = link.dataset.page === resolved;
+        link.classList.toggle('is-active', active);
+        if (active) {
+          link.setAttribute('aria-current', 'page');
+        } else {
+          link.removeAttribute('aria-current');
+        }
+      });
+
+      if (updateHash && window.location.hash !== '#' + resolved) {
+        window.location.hash = '#' + resolved;
+      }
     },
 
     applyTheme: function (theme) {
@@ -1142,6 +1291,7 @@
       UI.renderSummary();
       UI.renderCharts();
       UI.renderCategorySelects();
+      UI.renderRecent();
       UI.renderHistory();
       UI.renderSettingsLists();
     },
@@ -1176,18 +1326,156 @@
       UI.els.summaryIncome.textContent = Utils.formatMoney(summary.income);
       UI.els.summaryExpense.textContent = Utils.formatMoney(summary.expense);
       UI.els.summaryNet.textContent = Utils.formatMoney(summary.net);
-      UI.els.summaryNet.classList.remove('summary__value--income', 'summary__value--expense');
-      UI.els.summaryNet.classList.add(summary.net >= 0 ? 'summary__value--income' : 'summary__value--expense');
+      UI.els.summaryNet.classList.remove('kpi-card__value--net', 'kpi-card__value--expense');
+      UI.els.summaryNet.classList.add(summary.net >= 0 ? 'kpi-card__value--net' : 'kpi-card__value--expense');
+
+      var expPct = summary.income > 0 ? Utils.clamp((summary.expense / summary.income) * 100, 0, 100) : (summary.expense > 0 ? 100 : 0);
+      var netPct = summary.income > 0 ? Utils.clamp((summary.net / summary.income) * 100, 0, 100) : 0;
+      UI.renderMiniRing(UI.els.kpiRingExpense, expPct, 'var(--expense)');
+      UI.renderMiniRing(UI.els.kpiRingNet, netPct, summary.net >= 0 ? 'var(--savings)' : 'var(--expense)');
+      UI.renderKpiBars(summary);
+    },
+
+    renderMiniRing: function (container, percent, strokeColor) {
+      container.innerHTML = '';
+      var r = 21;
+      var c = 2 * Math.PI * r;
+      var offset = c * (1 - Utils.clamp(percent, 0, 100) / 100);
+      var svg = Charts.svgEl('svg', { viewBox: '0 0 54 54', width: 54, height: 54, 'aria-hidden': 'true' });
+      svg.appendChild(Charts.svgEl('circle', {
+        cx: 27, cy: 27, r: r, fill: 'none', stroke: 'var(--border)', 'stroke-width': 5
+      }));
+      svg.appendChild(Charts.svgEl('circle', {
+        cx: 27, cy: 27, r: r, fill: 'none', stroke: strokeColor, 'stroke-width': 5,
+        'stroke-dasharray': c.toFixed(2), 'stroke-dashoffset': offset.toFixed(2),
+        'stroke-linecap': 'round', transform: 'rotate(-90 27 27)'
+      }));
+      var txt = Charts.svgEl('text', {
+        x: 27, y: 27, 'text-anchor': 'middle', 'dominant-baseline': 'central', class: 'kpi-ring-text'
+      });
+      txt.textContent = Math.round(percent) + '%';
+      svg.appendChild(txt);
+      container.appendChild(svg);
+    },
+
+    renderKpiBars: function (summary) {
+      var container = UI.els.kpiBars;
+      container.innerHTML = '';
+      var maxVal = Math.max(summary.income, summary.expense, Math.abs(summary.net), 1);
+      var rows = [
+        { label: 'Доходы', value: summary.income, cls: 'kpi-bar-fill--income' },
+        { label: 'Расходы', value: summary.expense, cls: 'kpi-bar-fill--expense' },
+        { label: 'Итог', value: summary.net, cls: summary.net >= 0 ? 'kpi-bar-fill--net' : 'kpi-bar-fill--expense' }
+      ];
+      rows.forEach(function (row) {
+        var rowEl = document.createElement('div');
+        rowEl.className = 'kpi-bar-row';
+
+        var lbl = document.createElement('span');
+        lbl.className = 'kpi-bar-label';
+        lbl.textContent = row.label;
+
+        var track = document.createElement('div');
+        track.className = 'kpi-bar-track';
+
+        var fill = document.createElement('div');
+        fill.className = 'kpi-bar-fill ' + row.cls;
+        var pct = Math.max(0, (Math.abs(row.value) / maxVal) * 100);
+        fill.style.width = (row.value === 0 ? 0 : Math.max(4, pct * 0.68)) + '%';
+
+        var val = document.createElement('span');
+        val.className = 'kpi-bar-val';
+        val.textContent = Utils.formatMoney(row.value);
+
+        track.appendChild(fill);
+        track.appendChild(val);
+        rowEl.appendChild(lbl);
+        rowEl.appendChild(track);
+        container.appendChild(rowEl);
+      });
+    },
+
+    renderCategoryTable: function (container, items, emptyText, totalLabel) {
+      container.innerHTML = '';
+      if (!items || items.length === 0) {
+        var empty = document.createElement('p');
+        empty.className = 'empty-state';
+        empty.textContent = emptyText;
+        container.appendChild(empty);
+        return;
+      }
+
+      var table = document.createElement('table');
+      table.className = 'cat-table';
+
+      var thead = document.createElement('thead');
+      thead.innerHTML = '<tr><th>Категория</th><th class="num">%</th><th class="num">Сумма</th></tr>';
+      table.appendChild(thead);
+
+      var tbody = document.createElement('tbody');
+      var totalK = 0;
+      items.forEach(function (item) {
+        totalK += item.totalKopecks;
+        var tr = document.createElement('tr');
+
+        var tdCat = document.createElement('td');
+        var cell = document.createElement('div');
+        cell.className = 'cat-cell';
+        var badge = document.createElement('span');
+        badge.className = 'cat-badge';
+        badge.style.backgroundColor = item.category.color;
+        badge.textContent = item.category.icon;
+        var name = document.createElement('span');
+        name.className = 'cat-cell__name';
+        name.textContent = item.category.name;
+        name.title = item.category.name;
+        cell.appendChild(badge);
+        cell.appendChild(name);
+        tdCat.appendChild(cell);
+
+        var tdPct = document.createElement('td');
+        tdPct.className = 'num';
+        tdPct.textContent = item.percent.toFixed(0) + '%';
+
+        var tdAmt = document.createElement('td');
+        tdAmt.className = 'num';
+        tdAmt.textContent = Utils.formatMoney(item.total);
+
+        tr.appendChild(tdCat);
+        tr.appendChild(tdPct);
+        tr.appendChild(tdAmt);
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+
+      var tfoot = document.createElement('tfoot');
+      var footTr = document.createElement('tr');
+      var footLabel = document.createElement('td');
+      footLabel.colSpan = 2;
+      footLabel.textContent = totalLabel;
+      var footSum = document.createElement('td');
+      footSum.className = 'num';
+      footSum.textContent = Utils.formatMoney(Utils.fromKopecks(totalK));
+      footTr.appendChild(footLabel);
+      footTr.appendChild(footSum);
+      tfoot.appendChild(footTr);
+      table.appendChild(tfoot);
+
+      container.appendChild(table);
     },
 
     renderCharts: function () {
       var range = Utils.periodRange(App.state.period.kind, App.state.period.offset);
       var expItems = Transactions.getByCategory('expense', range);
       var incItems = Transactions.getByCategory('income', range);
+
+      UI.renderCategoryTable(UI.els.tableExpenses, expItems, 'Нет данных за выбранный период', 'Итого расходы');
+      UI.renderCategoryTable(UI.els.tableIncome, incItems, 'Нет данных за выбранный период', 'Итого доходы');
+
       Charts.renderDonut(UI.els.chartExpenses, expItems, 'Нет данных за выбранный период');
       Charts.renderDonut(UI.els.chartIncome, incItems, 'Нет данных за выбранный период');
 
-      var series = Transactions.getMonthlyBalanceSeries(12);
+      var series = Transactions.getMonthlyCashflowSeries(12);
       Charts.renderBalanceChart(UI.els.chartBalance, series);
     },
 
@@ -1240,6 +1528,106 @@
       }
     },
 
+    createTransactionItem: function (tx) {
+      var fallbackId = tx.type === 'expense' ? 'exp-other' : 'inc-other';
+      var cat = Categories.getById(tx.categoryId) || Categories.getById(fallbackId) || {
+        icon: tx.type === 'expense' ? '📦' : '💰',
+        name: 'Прочее'
+      };
+
+      var li = document.createElement('li');
+      li.className = 'transaction';
+      li.dataset.id = tx.id;
+
+      var iconEl = document.createElement('span');
+      iconEl.className = 'transaction__icon';
+      iconEl.setAttribute('aria-hidden', 'true');
+      iconEl.textContent = cat.icon;
+
+      var mainEl = document.createElement('div');
+      mainEl.className = 'transaction__main';
+
+      var topEl = document.createElement('div');
+      topEl.className = 'transaction__top';
+
+      var catEl = document.createElement('span');
+      catEl.className = 'transaction__category';
+      catEl.textContent = cat.name;
+
+      var dateEl = document.createElement('span');
+      dateEl.className = 'transaction__date';
+      dateEl.textContent = Utils.formatDate(tx.date);
+
+      topEl.appendChild(catEl);
+      topEl.appendChild(dateEl);
+      mainEl.appendChild(topEl);
+
+      if (tx.comment) {
+        var commentEl = document.createElement('div');
+        commentEl.className = 'transaction__comment';
+        commentEl.textContent = tx.comment;
+        commentEl.title = tx.comment;
+        mainEl.appendChild(commentEl);
+      }
+
+      var rightEl = document.createElement('div');
+      rightEl.className = 'transaction__right';
+
+      var amountEl = document.createElement('span');
+      amountEl.className = 'transaction__amount ' + (
+        tx.type === 'income' ? 'transaction__amount--income' : 'transaction__amount--expense'
+      );
+      amountEl.textContent = (tx.type === 'income' ? '+' : '−') + Utils.formatMoney(tx.amount);
+
+      var actionsEl = document.createElement('div');
+      actionsEl.className = 'transaction__actions';
+
+      var editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'icon-btn icon-btn--sm';
+      editBtn.dataset.action = 'edit';
+      editBtn.setAttribute('aria-label', 'Редактировать операцию');
+      editBtn.textContent = '✏️';
+
+      var delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'icon-btn icon-btn--sm';
+      delBtn.dataset.action = 'delete';
+      delBtn.setAttribute('aria-label', 'Удалить операцию');
+      delBtn.textContent = '🗑️';
+
+      actionsEl.appendChild(editBtn);
+      actionsEl.appendChild(delBtn);
+
+      rightEl.appendChild(amountEl);
+      rightEl.appendChild(actionsEl);
+
+      li.appendChild(iconEl);
+      li.appendChild(mainEl);
+      li.appendChild(rightEl);
+      return li;
+    },
+
+    renderRecent: function () {
+      var list = UI.els.recentTransactionsList;
+      var emptyEl = UI.els.recentEmpty;
+      list.innerHTML = '';
+
+      var recent = Transactions.getAll().slice(0, 5);
+      if (recent.length === 0) {
+        emptyEl.textContent = 'Пока нет операций. Добавьте первый доход или расход.';
+        emptyEl.hidden = false;
+        return;
+      }
+
+      emptyEl.hidden = true;
+      var frag = document.createDocumentFragment();
+      recent.forEach(function (tx) {
+        frag.appendChild(UI.createTransactionItem(tx));
+      });
+      list.appendChild(frag);
+    },
+
     renderHistory: function () {
       var list = UI.els.transactionsList;
       var emptyEl = UI.els.historyEmpty;
@@ -1275,83 +1663,7 @@
       var frag = document.createDocumentFragment();
 
       filtered.forEach(function (tx) {
-        var fallbackId = tx.type === 'expense' ? 'exp-other' : 'inc-other';
-        var cat = Categories.getById(tx.categoryId) || Categories.getById(fallbackId) || {
-          icon: tx.type === 'expense' ? '📦' : '💰',
-          name: 'Прочее'
-        };
-
-        var li = document.createElement('li');
-        li.className = 'transaction';
-        li.dataset.id = tx.id;
-
-        var iconEl = document.createElement('span');
-        iconEl.className = 'transaction__icon';
-        iconEl.setAttribute('aria-hidden', 'true');
-        iconEl.textContent = cat.icon;
-
-        var mainEl = document.createElement('div');
-        mainEl.className = 'transaction__main';
-
-        var topEl = document.createElement('div');
-        topEl.className = 'transaction__top';
-
-        var catEl = document.createElement('span');
-        catEl.className = 'transaction__category';
-        catEl.textContent = cat.name;
-
-        var dateEl = document.createElement('span');
-        dateEl.className = 'transaction__date';
-        dateEl.textContent = Utils.formatDate(tx.date);
-
-        topEl.appendChild(catEl);
-        topEl.appendChild(dateEl);
-        mainEl.appendChild(topEl);
-
-        if (tx.comment) {
-          var commentEl = document.createElement('div');
-          commentEl.className = 'transaction__comment';
-          commentEl.textContent = tx.comment;
-          commentEl.title = tx.comment;
-          mainEl.appendChild(commentEl);
-        }
-
-        var rightEl = document.createElement('div');
-        rightEl.className = 'transaction__right';
-
-        var amountEl = document.createElement('span');
-        amountEl.className = 'transaction__amount ' + (
-          tx.type === 'income' ? 'transaction__amount--income' : 'transaction__amount--expense'
-        );
-        amountEl.textContent = (tx.type === 'income' ? '+' : '−') + Utils.formatMoney(tx.amount);
-
-        var actionsEl = document.createElement('div');
-        actionsEl.className = 'transaction__actions';
-
-        var editBtn = document.createElement('button');
-        editBtn.type = 'button';
-        editBtn.className = 'icon-btn icon-btn--sm';
-        editBtn.dataset.action = 'edit';
-        editBtn.setAttribute('aria-label', 'Редактировать операцию');
-        editBtn.textContent = '✏️';
-
-        var delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'icon-btn icon-btn--sm';
-        delBtn.dataset.action = 'delete';
-        delBtn.setAttribute('aria-label', 'Удалить операцию');
-        delBtn.textContent = '🗑️';
-
-        actionsEl.appendChild(editBtn);
-        actionsEl.appendChild(delBtn);
-
-        rightEl.appendChild(amountEl);
-        rightEl.appendChild(actionsEl);
-
-        li.appendChild(iconEl);
-        li.appendChild(mainEl);
-        li.appendChild(rightEl);
-        frag.appendChild(li);
+        frag.appendChild(UI.createTransactionItem(tx));
       });
 
       list.appendChild(frag);
@@ -1609,9 +1921,106 @@
     },
 
     bindEvents: function () {
-      // Навигация по страницам
+      // Навигация между страницами
+      UI.els.navLinks.forEach(function (link) {
+        link.addEventListener('click', function (e) {
+          e.preventDefault();
+          UI.setPage(link.dataset.page, true);
+        });
+      });
+
       window.addEventListener('hashchange', function () {
-        UI.setActivePage(UI.getPageFromHash());
+        UI.setPage(UI.pageFromHash(), false);
+      });
+
+      // Аутентификация
+      var setAuthMode = function (mode) {
+        App.state.authMode = mode === 'register' ? 'register' : 'login';
+        var isReg = App.state.authMode === 'register';
+        UI.els.authTabLogin.classList.toggle('is-active', !isReg);
+        UI.els.authTabLogin.setAttribute('aria-selected', isReg ? 'false' : 'true');
+        UI.els.authTabRegister.classList.toggle('is-active', isReg);
+        UI.els.authTabRegister.setAttribute('aria-selected', isReg ? 'true' : 'false');
+        UI.els.authConfirmGroup.hidden = !isReg;
+        UI.els.authPassword.setAttribute('autocomplete', isReg ? 'new-password' : 'current-password');
+        UI.els.authSubmit.textContent = isReg ? 'Зарегистрироваться' : 'Войти';
+        UI.els.authError.hidden = true;
+        UI.els.authError.textContent = '';
+      };
+
+      UI.setAuthMode = setAuthMode;
+
+      UI.els.authTabLogin.addEventListener('click', function () {
+        setAuthMode('login');
+        UI.els.authUsername.focus();
+      });
+
+      UI.els.authTabRegister.addEventListener('click', function () {
+        setAuthMode('register');
+        UI.els.authUsername.focus();
+      });
+
+      UI.els.authForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var mode = App.state.authMode || 'login';
+        var username = UI.els.authUsername.value.trim();
+        var password = UI.els.authPassword.value;
+        var confirmPwd = UI.els.authPasswordConfirm.value;
+
+        var showAuthErr = function (msg) {
+          UI.els.authError.textContent = msg;
+          UI.els.authError.hidden = false;
+        };
+
+        if (username.length < 3 || username.length > 30) {
+          showAuthErr('Логин должен быть от 3 до 30 символов');
+          UI.els.authUsername.focus();
+          return;
+        }
+        if (password.length < 6) {
+          showAuthErr('Пароль должен быть не короче 6 символов');
+          UI.els.authPassword.focus();
+          return;
+        }
+        if (mode === 'register' && password !== confirmPwd) {
+          showAuthErr('Пароли не совпадают');
+          UI.els.authPasswordConfirm.focus();
+          return;
+        }
+
+        UI.els.authError.hidden = true;
+        UI.els.authSubmit.disabled = true;
+
+        var endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/login';
+        Api.request('POST', endpoint, { username: username, password: password })
+          .then(function () {
+            UI.els.authPassword.value = '';
+            UI.els.authPasswordConfirm.value = '';
+            return App.loadBackendState();
+          })
+          .then(function () {
+            UI.toast(mode === 'register' ? 'Регистрация выполнена' : 'Добро пожаловать!', 'success');
+          })
+          .catch(function (err) {
+            showAuthErr(err.message || 'Ошибка авторизации');
+          })
+          .finally(function () {
+            UI.els.authSubmit.disabled = false;
+          });
+      });
+
+      UI.els.btnLogout.addEventListener('click', function () {
+        Api.request('POST', '/api/auth/logout')
+          .catch(function () { /* игнорируем */ })
+          .finally(function () {
+            App.state.user = null;
+            App.state.transactions = [];
+            App.state.categories = DEFAULT_CATEGORIES.map(function (c) { return Object.assign({}, c); });
+            App.state.period = { kind: 'month', offset: 0 };
+            App.state.filters = { type: 'all', categoryId: 'all', from: '', to: '' };
+            UI.showAuthScreen('login');
+            UI.toast('Вы вышли из аккаунта', 'info');
+          });
       });
 
       // Переключение темы
@@ -1619,7 +2028,13 @@
         var next = App.state.settings.theme === 'dark' ? 'light' : 'dark';
         App.state.settings.theme = next;
         UI.applyTheme(next);
-        Storage.save(STORAGE_KEYS.settings, App.state.settings);
+        if (Api.isBackend) {
+          Api.request('PATCH', '/api/settings', { theme: next }).catch(function (err) {
+            UI.toast(err.message || 'Не удалось сохранить тему', 'error');
+          });
+        } else {
+          Storage.save(STORAGE_KEYS.settings, App.state.settings);
+        }
       });
 
       // Настройки
@@ -1714,8 +2129,8 @@
         UI.renderHistory();
       });
 
-      // Делегирование в списке операций
-      UI.els.transactionsList.addEventListener('click', function (e) {
+      // Делегирование в списке операций (история и последние операции)
+      var handleTxListClick = function (e) {
         var btn = e.target.closest('button[data-action]');
         if (!btn) return;
         var row = btn.closest('li.transaction');
@@ -1734,15 +2149,31 @@
             danger: true
           }).then(function (ok) {
             if (!ok) return;
-            Transactions.remove(txId);
-            UI.renderBalance();
-            UI.renderSummary();
-            UI.renderCharts();
-            UI.renderHistory();
-            UI.toast('Операция удалена', 'success');
+            var applyRemove = function () {
+              UI.renderBalance();
+              UI.renderSummary();
+              UI.renderCharts();
+              UI.renderRecent();
+              UI.renderHistory();
+              UI.toast('Операция удалена', 'success');
+            };
+            if (Api.isBackend) {
+              Api.request('DELETE', '/api/transactions/' + encodeURIComponent(txId)).then(function () {
+                App.state.transactions = App.state.transactions.filter(function (t) { return t.id !== txId; });
+                applyRemove();
+              }).catch(function (err) {
+                UI.toast(err.message || 'Ошибка удаления операции', 'error');
+              });
+            } else {
+              Transactions.remove(txId);
+              applyRemove();
+            }
           });
         }
-      });
+      };
+
+      UI.els.transactionsList.addEventListener('click', handleTxListClick);
+      UI.els.recentTransactionsList.addEventListener('click', handleTxListClick);
 
       // Форма категории
       UI.els.catForm.addEventListener('submit', function (e) {
@@ -1787,12 +2218,24 @@
             danger: true
           }).then(function (ok) {
             if (!ok) return;
-            Categories.remove(cat.id);
-            if (App.state.editingCategoryId === cat.id) {
-              UI.resetCategoryForm();
+            var applyCatRemove = function () {
+              if (App.state.editingCategoryId === cat.id) {
+                UI.resetCategoryForm();
+              }
+              UI.renderAll();
+              UI.toast('Категория удалена', 'success');
+            };
+            if (Api.isBackend) {
+              Api.request('DELETE', '/api/categories/' + encodeURIComponent(cat.id)).then(function () {
+                Categories.remove(cat.id);
+                applyCatRemove();
+              }).catch(function (err) {
+                UI.toast(err.message || 'Ошибка удаления категории', 'error');
+              });
+            } else {
+              Categories.remove(cat.id);
+              applyCatRemove();
             }
-            UI.renderAll();
-            UI.toast('Категория удалена', 'success');
           });
         }
       };
@@ -1853,10 +2296,23 @@
             danger: true
           }).then(function (ok) {
             if (!ok) return;
-            Storage.importAll(validated);
-            UI.applyTheme(App.state.settings.theme);
-            UI.renderAll();
-            UI.toast('Импорт завершён', 'success');
+            if (Api.isBackend) {
+              Api.request('POST', '/api/import', parsed).then(function (state) {
+                App.state.transactions = state.transactions || [];
+                App.state.categories = state.categories || [];
+                App.state.settings = state.settings || App.state.settings;
+                UI.applyTheme(App.state.settings.theme);
+                UI.renderAll();
+                UI.toast('Импорт завершён', 'success');
+              }).catch(function (err) {
+                UI.toast(err.message || 'Ошибка импорта', 'error');
+              });
+            } else {
+              Storage.importAll(validated);
+              UI.applyTheme(App.state.settings.theme);
+              UI.renderAll();
+              UI.toast('Импорт завершён', 'success');
+            }
           });
         };
 
@@ -1886,10 +2342,25 @@
           danger: true
         }).then(function (ok) {
           if (!ok) return;
-          Storage.resetAll();
-          UI.resetCategoryForm();
-          UI.renderAll();
-          UI.toast('Данные сброшены', 'info');
+          if (Api.isBackend) {
+            Api.request('POST', '/api/reset').then(function (state) {
+              App.state.transactions = state.transactions || [];
+              App.state.categories = state.categories || [];
+              App.state.settings = state.settings || App.state.settings;
+              App.state.period = { kind: 'month', offset: 0 };
+              App.state.filters = { type: 'all', categoryId: 'all', from: '', to: '' };
+              UI.resetCategoryForm();
+              UI.renderAll();
+              UI.toast('Данные сброшены', 'info');
+            }).catch(function (err) {
+              UI.toast(err.message || 'Ошибка сброса данных', 'error');
+            });
+          } else {
+            Storage.resetAll();
+            UI.resetCategoryForm();
+            UI.renderAll();
+            UI.toast('Данные сброшены', 'info');
+          }
         });
       });
 
@@ -1979,18 +2450,40 @@
         comment: comment
       };
 
-      if (App.state.editingTransactionId) {
-        Transactions.update(App.state.editingTransactionId, payload);
-      } else {
-        Transactions.add(payload);
-      }
+      var finishTxSave = function () {
+        UI.closeModal(UI.els.modalTransaction);
+        UI.renderBalance();
+        UI.renderSummary();
+        UI.renderCharts();
+        UI.renderRecent();
+        UI.renderHistory();
+        UI.toast('Операция сохранена', 'success');
+      };
 
-      UI.closeModal(UI.els.modalTransaction);
-      UI.renderBalance();
-      UI.renderSummary();
-      UI.renderCharts();
-      UI.renderHistory();
-      UI.toast('Операция сохранена', 'success');
+      if (Api.isBackend) {
+        var editingId = App.state.editingTransactionId;
+        var method = editingId ? 'PUT' : 'POST';
+        var path = editingId ? ('/api/transactions/' + encodeURIComponent(editingId)) : '/api/transactions';
+        Api.request(method, path, payload).then(function (savedTx) {
+          if (editingId) {
+            App.state.transactions = App.state.transactions.map(function (t) {
+              return t.id === editingId ? savedTx : t;
+            });
+          } else {
+            App.state.transactions.push(savedTx);
+          }
+          finishTxSave();
+        }).catch(function (err) {
+          showError(err.message || 'Не удалось сохранить операцию');
+        });
+      } else {
+        if (App.state.editingTransactionId) {
+          Transactions.update(App.state.editingTransactionId, payload);
+        } else {
+          Transactions.add(payload);
+        }
+        finishTxSave();
+      }
     },
 
     handleCategorySubmit: function () {
@@ -2022,20 +2515,71 @@
           UI.els.catName.focus();
           return;
         }
-        Categories.update(editingId, { name: name, icon: icon, color: color });
-        UI.resetCategoryForm();
-        UI.renderAll();
-        UI.toast('Категория обновлена', 'success');
+        if (Api.isBackend) {
+          Api.request('PUT', '/api/categories/' + encodeURIComponent(editingId), { name: name, icon: icon, color: color })
+            .then(function (updated) {
+              App.state.categories = App.state.categories.map(function (c) {
+                return c.id === editingId ? updated : c;
+              });
+              UI.resetCategoryForm();
+              UI.renderAll();
+              UI.toast('Категория обновлена', 'success');
+            })
+            .catch(function (err) {
+              showError(err.message || 'Не удалось обновить категорию');
+            });
+        } else {
+          Categories.update(editingId, { name: name, icon: icon, color: color });
+          UI.resetCategoryForm();
+          UI.renderAll();
+          UI.toast('Категория обновлена', 'success');
+        }
       } else {
         if (Categories.isNameTaken(type, name)) {
           showError('Категория с таким названием уже существует');
           UI.els.catName.focus();
           return;
         }
-        Categories.add({ type: type, name: name, icon: icon, color: color });
-        UI.resetCategoryForm();
-        UI.renderAll();
-        UI.toast('Категория добавлена', 'success');
+        if (Api.isBackend) {
+          Api.request('POST', '/api/categories', { type: type, name: name, icon: icon, color: color })
+            .then(function (created) {
+              App.state.categories.push(created);
+              UI.resetCategoryForm();
+              UI.renderAll();
+              UI.toast('Категория добавлена', 'success');
+            })
+            .catch(function (err) {
+              showError(err.message || 'Не удалось добавить категорию');
+            });
+        } else {
+          Categories.add({ type: type, name: name, icon: icon, color: color });
+          UI.resetCategoryForm();
+          UI.renderAll();
+          UI.toast('Категория добавлена', 'success');
+        }
+      }
+    },
+
+    showAuthScreen: function (mode) {
+      if (typeof UI.setAuthMode === 'function') {
+        UI.setAuthMode(mode || 'login');
+      }
+      UI.els.appShell.hidden = true;
+      UI.els.authScreen.hidden = false;
+      UI.els.userPanel.hidden = true;
+      UI.els.authPassword.value = '';
+      UI.els.authPasswordConfirm.value = '';
+      UI.els.authUsername.focus();
+    },
+
+    showAppShell: function (user) {
+      UI.els.authScreen.hidden = true;
+      UI.els.appShell.hidden = false;
+      if (user && user.username) {
+        UI.els.userName.textContent = '👤 ' + user.username;
+        UI.els.userPanel.hidden = false;
+      } else {
+        UI.els.userPanel.hidden = true;
       }
     }
   };
@@ -2045,6 +2589,9 @@
   // ---------------------------------------------------------------------------
   var App = {
     state: {
+      page: 'home',
+      authMode: 'login',
+      user: null,
       transactions: [],
       categories: [],
       settings: {},
@@ -2055,7 +2602,41 @@
       storageAvailable: true
     },
 
+    loadBackendState: function () {
+      return Api.request('GET', '/api/state').then(function (state) {
+        App.state.user = state.user || null;
+        App.state.transactions = Array.isArray(state.transactions) ? state.transactions : [];
+        App.state.categories = Array.isArray(state.categories) ? state.categories : [];
+        App.state.settings = state.settings || { version: 1, theme: 'light', currency: 'RUB' };
+        UI.showAppShell(App.state.user);
+        UI.applyTheme(App.state.settings.theme);
+        UI.renderAll();
+      });
+    },
+
     init: function () {
+      if (Api.isBackend) {
+        App.state.settings = { version: 1, theme: 'light', currency: 'RUB' };
+        App.state.categories = DEFAULT_CATEGORIES.map(function (c) { return Object.assign({}, c); });
+        App.state.transactions = [];
+        UI.init();
+        UI.els.appShell.hidden = true;
+
+        Api.request('GET', '/api/auth/me')
+          .then(function () {
+            return App.loadBackendState();
+          })
+          .catch(function (err) {
+            if (err && err.status === 401) {
+              UI.showAuthScreen('login');
+            } else {
+              UI.showAuthScreen('login');
+              UI.toast('Не удалось подключиться к серверу', 'error');
+            }
+          });
+        return;
+      }
+
       App.state.storageAvailable = Storage.checkAvailability();
 
       var corruptNotified = false;
